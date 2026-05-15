@@ -10,6 +10,7 @@ const { Pool } = require('pg');
 const axios = require('axios');
 const twilio = require('twilio');
 const Groq = require('groq-sdk');
+const cron = require('node-cron');
 
 const app = express();
 app.use(cors());
@@ -540,6 +541,178 @@ app.get('/api/calls', async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+});
+
+// ============================================================
+// AUTOMATIC DAILY LEARNING — Runs every day at 6 AM (Pakistan Time)
+// ============================================================
+
+// Function that runs the full daily learning cycle
+async function runDailyLearning() {
+  console.log('🧠 ========================================');
+  console.log('🧠 DAILY LEARNING ENGINE STARTED');
+  console.log('🧠 Time:', new Date().toISOString());
+  console.log('🧠 ========================================');
+  
+  try {
+    // Step 1: Analyze all unanalyzed calls
+    console.log('📊 Step 1: Finding unanalyzed calls...');
+    const unanalyzed = await pool.query(
+      `SELECT id FROM call_logs WHERE call_quality_score IS NULL AND status = 'completed'`
+    );
+    console.log(`📊 Found ${unanalyzed.rows.length} calls to analyze`);
+    
+    let analyzedCount = 0;
+    for (const row of unanalyzed.rows) {
+      const result = await analyzeCall(row.id);
+      if (result) analyzedCount++;
+      // 1 second delay between analyses to respect rate limits
+      await new Promise(r => setTimeout(r, 1000));
+    }
+    console.log(`✅ Analyzed ${analyzedCount} calls`);
+    
+    // Step 2: Calculate daily metrics
+    console.log('📈 Step 2: Calculating daily metrics...');
+    const tenantResult = await pool.query('SELECT id FROM tenants LIMIT 1');
+    if (tenantResult.rows.length === 0) {
+      console.log('⚠️ No tenants found. Skipping metrics.');
+      return;
+    }
+    const tenant = tenantResult.rows[0];
+    
+    const metrics = await pool.query(`
+      SELECT 
+        COUNT(*) as total_calls,
+        COUNT(*) FILTER (WHERE outcome = 'appointment_booked') as appointments,
+        AVG(duration_seconds)::INT as avg_duration,
+        AVG(call_quality_score) as avg_quality
+      FROM call_logs 
+      WHERE tenant_id = $1 AND created_at::date = CURRENT_DATE - INTERVAL '1 day'
+    `, [tenant.id]);
+    
+    const m = metrics.rows[0];
+    
+    if (parseInt(m.total_calls) > 0) {
+      await pool.query(`
+        INSERT INTO metrics (tenant_id, metric_date, total_calls, successful_calls, appointments_booked, avg_call_duration_seconds, avg_quality_score)
+        VALUES ($1, CURRENT_DATE - INTERVAL '1 day', $2, $3, $4, $5, $6)
+        ON CONFLICT (tenant_id, metric_date) DO UPDATE SET
+          total_calls = EXCLUDED.total_calls,
+          successful_calls = EXCLUDED.successful_calls,
+          appointments_booked = EXCLUDED.appointments_booked,
+          avg_call_duration_seconds = EXCLUDED.avg_call_duration_seconds,
+          avg_quality_score = EXCLUDED.avg_quality_score
+      `, [tenant.id, m.total_calls, m.appointments, m.appointments, m.avg_duration, m.avg_quality]);
+      
+      console.log(`✅ Saved metrics: ${m.total_calls} calls, ${m.appointments} appointments, ${m.avg_quality}/10 quality`);
+    } else {
+      console.log('ℹ️ No calls yesterday, skipping metrics');
+    }
+    
+    // Step 3: Check if quality is dropping and improve prompt
+    console.log('🎯 Step 3: Checking if prompt needs improvement...');
+    const lowQualityCheck = await pool.query(`
+      SELECT 
+        COUNT(*) as bad_calls,
+        AVG(call_quality_score) as avg_quality
+      FROM call_logs 
+      WHERE tenant_id = $1 
+        AND call_quality_score IS NOT NULL 
+        AND call_quality_score < 6
+        AND created_at > NOW() - INTERVAL '7 days'
+    `, [tenant.id]);
+    
+    const badCount = parseInt(lowQualityCheck.rows[0].bad_calls);
+    const avgQuality = parseFloat(lowQualityCheck.rows[0].avg_quality) || 0;
+    
+    console.log(`📊 Past 7 days: ${badCount} low-quality calls, ${avgQuality.toFixed(1)}/10 avg`);
+    
+    // Only improve if we have at least 3 bad calls AND quality is below 7
+    if (badCount >= 3 && avgQuality < 7) {
+      console.log('🔧 Quality dropping! Generating improved prompt...');
+      
+      // Get worst calls
+      const worstCalls = await pool.query(`
+        SELECT id, customer_concern, outcome, call_quality_score, transcript
+        FROM call_logs 
+        WHERE tenant_id = $1 AND call_quality_score < 6
+        ORDER BY call_quality_score ASC 
+        LIMIT 10
+      `, [tenant.id]);
+      
+      const currentTenant = await pool.query('SELECT * FROM tenants WHERE id = $1', [tenant.id]);
+      const currentPrompt = currentTenant.rows[0].system_prompt;
+      
+      const failedConversations = worstCalls.rows.map((c, i) => 
+        `--- FAILED CALL ${i+1} (Quality: ${c.call_quality_score}/10) ---\nCustomer wanted: ${c.customer_concern || 'unclear'}\nConversation:\n${c.transcript || 'N/A'}\n`
+      ).join('\n');
+      
+      const improvementPrompt = `You are improving a dental AI receptionist's system prompt based on failed calls.
+
+CURRENT PROMPT:
+${currentPrompt}
+
+FAILED CALLS (low quality scores):
+${failedConversations}
+
+Generate an IMPROVED system prompt that fixes the specific issues you see. Keep the warm professional tone, stay under 500 words, plain text only. Return ONLY the new prompt with no preamble.`;
+      
+      const completion = await groq.chat.completions.create({
+        messages: [{ role: 'user', content: improvementPrompt }],
+        model: 'llama-3.3-70b-versatile',
+        temperature: 0.7,
+        max_tokens: 800
+      });
+      
+      const newPrompt = completion.choices[0].message.content.trim();
+      
+      // Get next version number
+      const versionResult = await pool.query(
+        `SELECT COALESCE(MAX(version), 0) + 1 as next_version FROM prompt_versions WHERE tenant_id = $1`,
+        [tenant.id]
+      );
+      const nextVersion = versionResult.rows[0].next_version;
+      
+      // Save as new version (NOT activated yet — safety check)
+      await pool.query(
+        `INSERT INTO prompt_versions (tenant_id, prompt_text, version, active)
+         VALUES ($1, $2, $3, FALSE)`,
+        [tenant.id, newPrompt, nextVersion]
+      );
+      
+      console.log(`✅ Saved improved prompt as version ${nextVersion} (not yet active)`);
+      console.log('ℹ️ Review at /api/learning/prompts then activate at /api/learning/activate-prompt/' + nextVersion);
+    } else {
+      console.log('✅ Quality is good, no prompt changes needed');
+    }
+    
+    console.log('🧠 ========================================');
+    console.log('🧠 DAILY LEARNING COMPLETE');
+    console.log('🧠 ========================================');
+    
+  } catch (err) {
+    console.error('❌ Daily learning error:', err);
+  }
+}
+
+// Schedule daily learning at 6 AM Pakistan Time (which is 1 AM UTC)
+cron.schedule('0 1 * * *', () => {
+  console.log('⏰ Cron triggered: Starting daily learning...');
+  runDailyLearning();
+}, {
+  timezone: 'UTC'
+});
+
+console.log('⏰ Daily learning scheduler activated (runs every day at 6 AM Pakistan Time)');
+
+// API: Manually trigger the daily learning (for testing)
+app.post('/api/learning/run-now', async (req, res) => {
+  console.log('🔧 Manual learning triggered via API');
+  runDailyLearning(); // Don't await — run in background
+  res.json({ 
+    success: true, 
+    message: 'Daily learning started in background. Check Railway logs to see progress.' 
+  });
 });
 
 // ============================================================
