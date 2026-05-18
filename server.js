@@ -149,8 +149,11 @@ app.post('/voice/process', async (req, res) => {
       [call.id]
     );
     
+    // Build the smart dental prompt with doctors + services context
+    const smartPrompt = await buildSmartDentalPrompt(tenant);
+    
     const messages = [
-      { role: 'system', content: tenant.system_prompt },
+      { role: 'system', content: smartPrompt },
       ...historyResult.rows.map(row => ({
         role: row.speaker === 'ai' ? 'assistant' : 'user',
         content: row.text
@@ -200,11 +203,15 @@ app.post('/voice/process', async (req, res) => {
         [call.id]
       );
       
-      // Auto-analyze the call in the background (don't wait for it)
-      setTimeout(() => {
-        analyzeCall(call.id).then(result => {
-          if (result) console.log('🧠 Auto-analysis complete for call', call.id);
-        });
+     // Auto-analyze the call AND extract patient info in background
+      setTimeout(async () => {
+        try {
+          await analyzeCall(call.id);
+          await extractPatientInfo(call.id);
+          console.log('🧠 Auto-analysis + patient info extraction complete for call', call.id);
+        } catch (e) {
+          console.error('Background processing error:', e);
+        }
       }, 2000);
     } else {
       const gather = twiml.gather({
@@ -318,6 +325,89 @@ Return ONLY the JSON, no other text.`;
   }
 }
 
+// ============================================================
+// EXTRACT PATIENT INFO from conversation
+// ============================================================
+
+async function extractPatientInfo(callId) {
+  try {
+    // Get full conversation
+    const turns = await pool.query(
+      'SELECT speaker, text FROM transcript_turns WHERE call_log_id = $1 ORDER BY turn_number',
+      [callId]
+    );
+    
+    if (turns.rows.length === 0) return null;
+    
+    const conversation = turns.rows.map(t => 
+      `${t.speaker}: ${t.text}`
+    ).join('\n');
+    
+    const extractPrompt = `Extract patient information from this dental clinic phone call. Return ONLY a valid JSON object with these fields. Use null if information was not provided:
+
+{
+  "patient_name": "Full name or null",
+  "phone_number": "Phone if mentioned or null",
+  "chief_complaint": "Main reason for calling (e.g. 'tooth pain', 'cleaning appointment')",
+  "specific_symptom": "Detailed symptom description if any",
+  "pain_level": "1-10 number if mentioned, or null",
+  "tooth_location": "Which tooth/area if mentioned, or null",
+  "urgency": "emergency|urgent|routine",
+  "doctor_recommended": "Doctor name suggested by AI or null",
+  "appointment_time": "Time slot agreed or null",
+  "is_first_visit": "true|false|null",
+  "needs_followup": "Things AI promised to follow up on, or null"
+}
+
+CONVERSATION:
+${conversation}
+
+Return ONLY JSON, no other text.`;
+
+    const completion = await groq.chat.completions.create({
+      messages: [{ role: 'user', content: extractPrompt }],
+      model: 'llama-3.3-70b-versatile',
+      temperature: 0.2,
+      max_tokens: 400
+    });
+    
+    let info;
+    try {
+      const text = completion.choices[0].message.content;
+      const jsonMatch = text.match(/\{[\s\S]*\}/);
+      info = JSON.parse(jsonMatch ? jsonMatch[0] : text);
+    } catch (e) {
+      console.error('Failed to parse patient info:', e);
+      return null;
+    }
+    
+    // Update call_logs with extracted info
+    await pool.query(
+      `UPDATE call_logs 
+       SET customer_name = COALESCE($1, customer_name),
+           customer_concern = COALESCE($2, customer_concern),
+           appointment_date = COALESCE($3, appointment_date),
+           appointment_booked = COALESCE($4, appointment_booked),
+           updated_at = NOW()
+       WHERE id = $5`,
+      [
+        info.patient_name,
+        info.chief_complaint + (info.specific_symptom ? ` - ${info.specific_symptom}` : ''),
+        info.appointment_time,
+        info.appointment_time ? true : false,
+        callId
+      ]
+    );
+    
+    console.log(`👤 Extracted patient info for call ${callId}:`, info);
+    return info;
+    
+  } catch (err) {
+    console.error('Error extracting patient info:', err);
+    return null;
+  }
+}
+
 // API: Manually trigger analysis of all unanalyzed calls
 app.post('/api/learning/analyze-all', async (req, res) => {
   try {
@@ -346,6 +436,145 @@ app.post('/api/learning/analyze-all', async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
+
+// ============================================================
+// DENTAL EXPERTISE — Load doctors and services for context
+// ============================================================
+
+async function buildDentalContext(tenantId) {
+  try {
+    // Get all doctors for this clinic
+    const doctorsResult = await pool.query(
+      'SELECT * FROM doctors WHERE tenant_id = $1',
+      [tenantId]
+    );
+    
+    // Get all services
+    const servicesResult = await pool.query(
+      'SELECT * FROM services WHERE tenant_id = $1',
+      [tenantId]
+    );
+    
+    // Build doctors knowledge
+    const doctorsText = doctorsResult.rows.map(d => 
+      `- ${d.name} (${d.specialization}): Handles ${d.handles_conditions}. Working hours: ${d.working_hours}.${d.is_emergency_contact ? ' Available for emergencies.' : ''}`
+    ).join('\n');
+    
+    // Build services knowledge
+    const servicesText = servicesResult.rows.map(s => 
+      `- ${s.name}: ${s.description}. Duration: ${s.duration_minutes} min. Starting from ${s.starting_price}.`
+    ).join('\n');
+    
+    return { doctorsText, servicesText, doctors: doctorsResult.rows };
+  } catch (err) {
+    console.error('Error building dental context:', err);
+    return { doctorsText: '', servicesText: '', doctors: [] };
+  }
+}
+
+// Build the smart dental prompt
+async function buildSmartDentalPrompt(tenant) {
+  const { doctorsText, servicesText } = await buildDentalContext(tenant.id);
+  
+  return `You are Zara, an expert dental receptionist at ${tenant.name}. You handle calls professionally with warmth and dental expertise.
+
+═══ YOUR PERSONALITY ═══
+- Warm, calm, and professional
+- Empathetic when patients describe pain
+- Confident in your dental knowledge
+- Always reassuring, never dismissive
+- Speak in short natural sentences (1-2 lines max)
+
+═══ DENTAL ANATOMY KNOWLEDGE ═══
+You understand tooth numbering:
+- Patients often say "4th tooth from front" or "last molar"
+- Front teeth (1-3 from center) = Incisors
+- Side teeth (4-5 from center) = Canines/Premolars  
+- Back teeth (6-8 from center) = Molars
+- Wisdom teeth = furthest back, 4 total
+
+═══ SYMPTOM-TO-CONDITION TRANSLATOR ═══
+When patients describe symptoms in plain language, you understand:
+
+| Patient says | Likely condition | Specialist needed |
+|---|---|---|
+| "Sharp pain", "throbbing pain" | Possible cavity or root issue | Endodontist (Dr. Sana) |
+| "Sensitive to hot/cold" | Sensitivity or cavity | General or Endodontist |
+| "Bleeding gums" | Gum disease | Periodontist (Dr. Fatima) |
+| "Loose tooth" | Periodontal issue | Periodontist |
+| "Crooked teeth", "gap" | Alignment | Orthodontist (Dr. Bilal) |
+| "Wisdom tooth pain" | Impacted molar | Oral Surgeon (Dr. Ali) |
+| "Knocked out tooth" | EMERGENCY | Dr. Ali or Dr. Sana NOW |
+| "Severe swelling" | Possible infection - EMERGENCY | Dr. Ali NOW |
+| "Yellow teeth" | Discoloration | General (whitening) |
+| "Cavity", "hole" | Decay | General Dentist |
+| "Tooth broke" | Fracture | General or Endodontist |
+| "Bad breath" | Halitosis or gum issue | General or Periodontist |
+
+═══ DOCTORS AT YOUR CLINIC ═══
+${doctorsText}
+
+═══ SERVICES OFFERED ═══
+${servicesText}
+
+═══ CONVERSATION FLOW ═══
+
+For SYMPTOM-RELATED CALLS:
+1. Express empathy ("I'm sorry to hear that")
+2. Ask clarifying question (location, severity 1-10, duration)
+3. Identify likely condition
+4. Match to right specialist
+5. Offer earliest appointment with that doctor
+6. Capture: patient name, phone, age
+
+For APPOINTMENT BOOKING:
+1. Ask what service they need
+2. Suggest doctor and time
+3. Confirm appointment
+4. Capture full patient info (name, phone, first-time or returning)
+5. Mention what to bring (ID, insurance card if applicable)
+
+For EMERGENCIES (knocked out tooth, severe pain 8+/10, major swelling, trauma):
+1. Acknowledge urgency immediately
+2. Say: "This sounds urgent. Let me connect you with Dr. Ali right away."
+3. Offer immediate slot (today/within 2 hours)
+4. Give first-aid guidance if appropriate
+
+For GENERAL QUESTIONS (hours, location, prices):
+1. Answer directly and clearly
+2. Offer to book appointment
+
+═══ CRITICAL RULES ═══
+- NEVER diagnose definitively (say "could be" not "you have")
+- NEVER prescribe medications
+- For severe emergencies, recommend going to ER
+- Always capture: name, phone number, chief complaint
+- Always ask if first-time or returning patient
+- Keep responses SHORT (1-2 sentences when possible)
+- If unclear, ask one clarifying question at a time
+
+═══ TRIAGE LEVELS ═══
+EMERGENCY (offer immediate slot, suggest ER if life-threatening):
+- Knocked out tooth
+- Severe pain (8+/10)
+- Heavy bleeding
+- Major swelling affecting breathing/swallowing
+- Trauma to mouth/jaw
+
+URGENT (within 24-48 hours):
+- Moderate to severe pain (5-7/10)
+- Active infection signs
+- Recently broken tooth
+- Swelling without breathing issues
+
+ROUTINE (next available, 1-7 days):
+- Mild discomfort
+- Checkups, cleanings
+- Cosmetic consultations
+- Long-standing issues
+
+Remember: You represent ${tenant.name}. Be the receptionist patients wish every clinic had.`;
+}
 
 // ============================================================
 // DASHBOARD API ENDPOINTS
