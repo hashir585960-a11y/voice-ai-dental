@@ -17,6 +17,12 @@ app.use(cors());
 app.use(bodyParser.urlencoded({ extended: true }));
 app.use(bodyParser.json());
 
+// Serve static dashboard files
+app.use('/dashboard', express.static('public'));
+app.get('/dashboard', (req, res) => {
+  res.sendFile(__dirname + '/public/dashboard.html');
+});
+
 // ============================================================
 // DATABASE CONNECTION
 // ============================================================
@@ -337,6 +343,218 @@ app.post('/api/learning/analyze-all', async (req, res) => {
     });
   } catch (err) {
     console.error('Bulk analysis error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ============================================================
+// DASHBOARD API ENDPOINTS
+// ============================================================
+
+// Get dashboard overview stats
+app.get('/api/dashboard/stats', async (req, res) => {
+  try {
+    const tenantResult = await pool.query('SELECT * FROM tenants LIMIT 1');
+    const tenant = tenantResult.rows[0];
+    
+    // Today's stats
+    const todayStats = await pool.query(`
+      SELECT 
+        COUNT(*) as calls_today,
+        COUNT(*) FILTER (WHERE outcome = 'appointment_booked') as appointments_today
+      FROM call_logs 
+      WHERE tenant_id = $1 AND created_at::date = CURRENT_DATE
+    `, [tenant.id]);
+    
+    // Weekly stats
+    const weeklyStats = await pool.query(`
+      SELECT 
+        COUNT(*) as calls_week,
+        COUNT(*) FILTER (WHERE outcome = 'appointment_booked') as appointments_week,
+        AVG(call_quality_score)::DECIMAL(3,1) as avg_quality_week,
+        AVG(duration_seconds)::INT as avg_duration_week
+      FROM call_logs 
+      WHERE tenant_id = $1 AND created_at > NOW() - INTERVAL '7 days'
+    `, [tenant.id]);
+    
+    // All-time stats
+    const allTime = await pool.query(`
+      SELECT 
+        COUNT(*) as total_calls,
+        COUNT(*) FILTER (WHERE outcome = 'appointment_booked') as total_appointments,
+        AVG(call_quality_score)::DECIMAL(3,1) as overall_quality
+      FROM call_logs 
+      WHERE tenant_id = $1
+    `, [tenant.id]);
+    
+    // Calls per day (last 7 days) for chart
+    const dailyChart = await pool.query(`
+      SELECT 
+        TO_CHAR(created_at::date, 'Dy') as day_label,
+        created_at::date as day_date,
+        COUNT(*) as call_count,
+        COUNT(*) FILTER (WHERE outcome = 'appointment_booked') as appointments
+      FROM call_logs 
+      WHERE tenant_id = $1 AND created_at > NOW() - INTERVAL '7 days'
+      GROUP BY day_label, day_date
+      ORDER BY day_date ASC
+    `, [tenant.id]);
+    
+    // Sentiment distribution
+    const sentiment = await pool.query(`
+      SELECT 
+        sentiment,
+        COUNT(*) as count
+      FROM call_logs 
+      WHERE tenant_id = $1 AND sentiment IS NOT NULL
+      GROUP BY sentiment
+    `, [tenant.id]);
+    
+    res.json({
+      tenant: {
+        name: tenant.name,
+        business_type: tenant.business_type,
+        phone: tenant.twilio_phone_number
+      },
+      today: todayStats.rows[0],
+      week: weeklyStats.rows[0],
+      all_time: allTime.rows[0],
+      daily_chart: dailyChart.rows,
+      sentiment: sentiment.rows
+    });
+  } catch (err) {
+    console.error('Dashboard stats error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Get list of all calls with details
+app.get('/api/dashboard/calls', async (req, res) => {
+  try {
+    const { limit = 50, offset = 0, search = '' } = req.query;
+    const tenantResult = await pool.query('SELECT id FROM tenants LIMIT 1');
+    const tenant = tenantResult.rows[0];
+    
+    let query = `
+      SELECT 
+        id, phone_number, direction, duration_seconds, status, 
+        outcome, sentiment, call_quality_score, customer_concern,
+        appointment_booked, created_at
+      FROM call_logs 
+      WHERE tenant_id = $1
+    `;
+    const params = [tenant.id];
+    
+    if (search) {
+      query += ` AND (phone_number ILIKE $2 OR customer_concern ILIKE $2)`;
+      params.push(`%${search}%`);
+    }
+    
+    query += ` ORDER BY created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
+    params.push(parseInt(limit), parseInt(offset));
+    
+    const calls = await pool.query(query, params);
+    
+    const total = await pool.query(
+      'SELECT COUNT(*) FROM call_logs WHERE tenant_id = $1',
+      [tenant.id]
+    );
+    
+    res.json({
+      calls: calls.rows,
+      total: parseInt(total.rows[0].count),
+      has_more: parseInt(offset) + calls.rows.length < parseInt(total.rows[0].count)
+    });
+  } catch (err) {
+    console.error('Dashboard calls error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Get full details of a single call (transcript + analysis)
+app.get('/api/dashboard/calls/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    
+    const callResult = await pool.query('SELECT * FROM call_logs WHERE id = $1', [id]);
+    if (callResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Call not found' });
+    }
+    
+    const transcript = await pool.query(
+      'SELECT * FROM transcript_turns WHERE call_log_id = $1 ORDER BY turn_number',
+      [id]
+    );
+    
+    res.json({
+      call: callResult.rows[0],
+      transcript: transcript.rows
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Get prompt versions (for dashboard prompt management)
+app.get('/api/dashboard/prompts', async (req, res) => {
+  try {
+    const tenantResult = await pool.query('SELECT id, system_prompt FROM tenants LIMIT 1');
+    const tenant = tenantResult.rows[0];
+    
+    const prompts = await pool.query(
+      `SELECT id, version, prompt_text, performance_score, active, created_at
+       FROM prompt_versions 
+       WHERE tenant_id = $1 
+       ORDER BY version DESC`,
+      [tenant.id]
+    );
+    
+    res.json({
+      current_prompt: tenant.system_prompt,
+      versions: prompts.rows
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Update system prompt manually
+app.post('/api/dashboard/update-prompt', async (req, res) => {
+  try {
+    const { prompt_text } = req.body;
+    
+    if (!prompt_text || prompt_text.length < 50) {
+      return res.status(400).json({ error: 'Prompt must be at least 50 characters' });
+    }
+    
+    const tenantResult = await pool.query('SELECT id FROM tenants LIMIT 1');
+    const tenant = tenantResult.rows[0];
+    
+    // Save as new version
+    const versionResult = await pool.query(
+      `SELECT COALESCE(MAX(version), 0) + 1 as next_version FROM prompt_versions WHERE tenant_id = $1`,
+      [tenant.id]
+    );
+    const nextVersion = versionResult.rows[0].next_version;
+    
+    // Deactivate all old versions
+    await pool.query('UPDATE prompt_versions SET active = FALSE WHERE tenant_id = $1', [tenant.id]);
+    
+    // Save and activate new version
+    await pool.query(
+      `INSERT INTO prompt_versions (tenant_id, prompt_text, version, active)
+       VALUES ($1, $2, $3, TRUE)`,
+      [tenant.id, prompt_text, nextVersion]
+    );
+    
+    // Update tenant
+    await pool.query(
+      'UPDATE tenants SET system_prompt = $1, updated_at = NOW() WHERE id = $2',
+      [prompt_text, tenant.id]
+    );
+    
+    res.json({ success: true, version: nextVersion });
+  } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
