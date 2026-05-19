@@ -10,6 +10,7 @@ const { Pool } = require('pg');
 const axios = require('axios');
 const twilio = require('twilio');
 const Groq = require('groq-sdk');
+const { google } = require('googleapis');
 const cron = require('node-cron');
 
 const app = express();
@@ -203,16 +204,20 @@ app.post('/voice/process', async (req, res) => {
         [call.id]
       );
       
-     // Auto-analyze the call AND extract patient info in background
+    // Auto-analyze the call, extract patient info, AND book appointment in background
       setTimeout(async () => {
         try {
           await analyzeCall(call.id);
-          await extractPatientInfo(call.id);
-          console.log('🧠 Auto-analysis + patient info extraction complete for call', call.id);
+          const patientInfo = await extractPatientInfo(call.id);
+          if (patientInfo) {
+            await autoBookAppointment(call.id, patientInfo);
+          }
+          console.log('🧠 Auto-analysis + patient info + appointment booking complete for call', call.id);
         } catch (e) {
           console.error('Background processing error:', e);
         }
       }, 2000);
+
     } else {
       const gather = twiml.gather({
         input: 'speech',
@@ -408,6 +413,83 @@ Return ONLY JSON, no other text.`;
   }
 }
 
+// ============================================================
+// AUTO-BOOK APPOINTMENT after call ends
+// ============================================================
+
+async function autoBookAppointment(callId, patientInfo) {
+  try {
+    if (!patientInfo || !patientInfo.appointment_time || !patientInfo.patient_name) {
+      console.log('📅 No appointment info to book');
+      return null;
+    }
+    
+    // Try to parse the appointment time
+    let appointmentDate;
+    const timeStr = patientInfo.appointment_time.toLowerCase();
+    
+    // Default to tomorrow if "tomorrow" mentioned
+    if (timeStr.includes('tomorrow')) {
+      appointmentDate = new Date();
+      appointmentDate.setDate(appointmentDate.getDate() + 1);
+    } 
+    // Default to today if "today" mentioned  
+    else if (timeStr.includes('today')) {
+      appointmentDate = new Date();
+    }
+    // Otherwise, try to parse it directly
+    else {
+      appointmentDate = new Date(patientInfo.appointment_time);
+    }
+    
+    // Extract hour from time string (e.g., "10am" or "3pm")
+    const timeMatch = timeStr.match(/(\d{1,2})\s*(am|pm)/i);
+    if (timeMatch) {
+      let hour = parseInt(timeMatch[1]);
+      if (timeMatch[2].toLowerCase() === 'pm' && hour !== 12) hour += 12;
+      if (timeMatch[2].toLowerCase() === 'am' && hour === 12) hour = 0;
+      appointmentDate.setHours(hour, 0, 0, 0);
+    } else {
+      // Default to 10 AM if no time found
+      appointmentDate.setHours(10, 0, 0, 0);
+    }
+    
+    // Validate date is in future
+    if (appointmentDate < new Date()) {
+      console.log('⚠️ Appointment date is in past, skipping booking');
+      return null;
+    }
+    
+    // Book it
+    const booking = await createAppointment({
+      patientName: patientInfo.patient_name,
+      patientPhone: patientInfo.phone_number,
+      concern: patientInfo.chief_complaint,
+      doctorName: patientInfo.doctor_recommended,
+      startTime: appointmentDate.toISOString(),
+      durationMinutes: 30
+    });
+    
+    if (booking && booking.success) {
+      // Save to database
+      await pool.query(
+        `UPDATE call_logs 
+         SET appointment_booked = TRUE,
+             appointment_date = $1,
+             updated_at = NOW()
+         WHERE id = $2`,
+        [appointmentDate.toISOString(), callId]
+      );
+      console.log('✅ Appointment auto-booked:', booking.eventLink);
+    }
+    
+    return booking;
+  } catch (err) {
+    console.error('Auto-book error:', err);
+    return null;
+  }
+}
+
 // API: Manually trigger analysis of all unanalyzed calls
 app.post('/api/learning/analyze-all', async (req, res) => {
   try {
@@ -529,10 +611,23 @@ For SYMPTOM-RELATED CALLS:
 
 For APPOINTMENT BOOKING:
 1. Ask what service they need
-2. Suggest doctor and time
-3. Confirm appointment
-4. Capture full patient info (name, phone, first-time or returning)
-5. Mention what to bring (ID, insurance card if applicable)
+2. Ask preferred day (today, tomorrow, this week, specific date)
+3. Ask preferred time (morning, afternoon, or specific time like "10 AM")
+4. Suggest a specific doctor based on their need
+5. CONFIRM THE EXACT TIME and date clearly - say "So that's Tuesday May 19th at 10 AM with Dr. Ahmed, correct?"
+6. Capture full patient info:
+   - Full name (ask spell if unclear)
+   - Phone number
+   - First-time or returning patient
+7. Mention: "You'll receive a confirmation. Please arrive 10 minutes early. Bring photo ID."
+8. End with: "Anything else?"
+
+IMPORTANT: When confirming appointment time, ALWAYS state:
+- The day of week
+- The date
+- The specific time (e.g., "10 AM")
+- The doctor name
+This helps the system book correctly.
 
 For EMERGENCIES (knocked out tooth, severe pain 8+/10, major swelling, trauma):
 1. Acknowledge urgency immediately
@@ -1165,6 +1260,211 @@ app.post('/api/learning/run-now', async (req, res) => {
 // ============================================================
 // START SERVER
 // ============================================================
+
+// ============================================================
+// GOOGLE CALENDAR INTEGRATION
+// ============================================================
+
+let calendarClient = null;
+
+// Initialize Google Calendar client
+function initializeCalendar() {
+  try {
+    if (!process.env.GOOGLE_SERVICE_ACCOUNT_JSON || !process.env.GOOGLE_CALENDAR_ID) {
+      console.log('⚠️  Google Calendar not configured (missing env vars)');
+      return null;
+    }
+    
+    const credentials = JSON.parse(process.env.GOOGLE_SERVICE_ACCOUNT_JSON);
+    const auth = new google.auth.GoogleAuth({
+      credentials,
+      scopes: ['https://www.googleapis.com/auth/calendar']
+    });
+    
+    calendarClient = google.calendar({ version: 'v3', auth });
+    console.log('✅ Google Calendar initialized');
+    return calendarClient;
+  } catch (err) {
+    console.error('❌ Google Calendar initialization error:', err.message);
+    return null;
+  }
+}
+
+// Initialize on startup
+initializeCalendar();
+
+// Get available slots for a date
+async function getAvailableSlots(date, durationMinutes = 30) {
+  if (!calendarClient) return [];
+  
+  try {
+    const startOfDay = new Date(date);
+    startOfDay.setHours(10, 0, 0, 0); // Clinic opens 10 AM
+    
+    const endOfDay = new Date(date);
+    endOfDay.setHours(20, 0, 0, 0); // Clinic closes 8 PM
+    
+    // Get existing events
+    const events = await calendarClient.events.list({
+      calendarId: process.env.GOOGLE_CALENDAR_ID,
+      timeMin: startOfDay.toISOString(),
+      timeMax: endOfDay.toISOString(),
+      singleEvents: true,
+      orderBy: 'startTime'
+    });
+    
+    const busySlots = events.data.items.map(e => ({
+      start: new Date(e.start.dateTime || e.start.date),
+      end: new Date(e.end.dateTime || e.end.date)
+    }));
+    
+    // Generate available slots
+    const slots = [];
+    let current = new Date(startOfDay);
+    while (current < endOfDay) {
+      const slotEnd = new Date(current.getTime() + durationMinutes * 60000);
+      const isFree = !busySlots.some(busy => 
+        (current >= busy.start && current < busy.end) ||
+        (slotEnd > busy.start && slotEnd <= busy.end) ||
+        (current <= busy.start && slotEnd >= busy.end)
+      );
+      
+      if (isFree) {
+        slots.push({
+          start: current.toISOString(),
+          end: slotEnd.toISOString(),
+          display: current.toLocaleTimeString('en-US', { 
+            hour: 'numeric', 
+            minute: '2-digit',
+            hour12: true,
+            timeZone: 'Asia/Karachi'
+          })
+        });
+      }
+      current = new Date(current.getTime() + 30 * 60000); // 30-min intervals
+    }
+    
+    return slots;
+  } catch (err) {
+    console.error('Error getting available slots:', err);
+    return [];
+  }
+}
+
+// Create a calendar appointment
+async function createAppointment({
+  patientName,
+  patientPhone,
+  concern,
+  doctorName,
+  startTime,
+  durationMinutes = 30
+}) {
+  if (!calendarClient) {
+    console.log('⚠️ Calendar not initialized');
+    return null;
+  }
+  
+  try {
+    const start = new Date(startTime);
+    const end = new Date(start.getTime() + durationMinutes * 60000);
+    
+    const event = {
+      summary: `${patientName} - ${concern || 'Dental Appointment'}`,
+      description: `
+Patient: ${patientName}
+Phone: ${patientPhone || 'Not provided'}
+Concern: ${concern || 'Not specified'}
+Doctor: ${doctorName || 'To be assigned'}
+Booked by: AI Receptionist (Zara)
+      `.trim(),
+      start: {
+        dateTime: start.toISOString(),
+        timeZone: 'Asia/Karachi'
+      },
+      end: {
+        dateTime: end.toISOString(),
+        timeZone: 'Asia/Karachi'
+      },
+      reminders: {
+        useDefault: false,
+        overrides: [
+          { method: 'popup', minutes: 60 },
+          { method: 'popup', minutes: 1440 } // 24 hours
+        ]
+      }
+    };
+    
+    const result = await calendarClient.events.insert({
+      calendarId: process.env.GOOGLE_CALENDAR_ID,
+      resource: event
+    });
+    
+    console.log('📅 Appointment created:', result.data.htmlLink);
+    return {
+      success: true,
+      eventId: result.data.id,
+      eventLink: result.data.htmlLink,
+      startTime: start.toISOString()
+    };
+  } catch (err) {
+    console.error('Error creating appointment:', err);
+    return { success: false, error: err.message };
+  }
+}
+
+// API: Get available slots for a date
+app.get('/api/calendar/available-slots', async (req, res) => {
+  try {
+    const { date, duration } = req.query;
+    const targetDate = date ? new Date(date) : new Date();
+    const slots = await getAvailableSlots(targetDate, parseInt(duration) || 30);
+    res.json({ date: targetDate.toISOString().split('T')[0], slots });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// API: Create appointment manually (for testing or dashboard)
+app.post('/api/calendar/book', async (req, res) => {
+  try {
+    const result = await createAppointment(req.body);
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// API: Get all upcoming appointments
+app.get('/api/calendar/upcoming', async (req, res) => {
+  if (!calendarClient) {
+    return res.json({ appointments: [], message: 'Calendar not configured' });
+  }
+  
+  try {
+    const events = await calendarClient.events.list({
+      calendarId: process.env.GOOGLE_CALENDAR_ID,
+      timeMin: new Date().toISOString(),
+      maxResults: 20,
+      singleEvents: true,
+      orderBy: 'startTime'
+    });
+    
+    res.json({
+      appointments: events.data.items.map(e => ({
+        id: e.id,
+        title: e.summary,
+        description: e.description,
+        start: e.start.dateTime || e.start.date,
+        end: e.end.dateTime || e.end.date,
+        link: e.htmlLink
+      }))
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`🎙️ Voice AI Server running on port ${PORT}`);
